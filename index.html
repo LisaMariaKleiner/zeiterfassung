@@ -10,6 +10,7 @@
 <meta name="theme-color" content="#fff4f8" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#140a10" media="(prefers-color-scheme: dark)">
 <link rel="manifest" href="manifest.webmanifest">
+<script src="config.js"></script>
 <link rel="apple-touch-icon" href="icon-180.png">
 <link rel="icon" href="icon-192.png">
 <title>Zeiterfassung</title>
@@ -147,7 +148,7 @@ const WEEKDAYS = [[1, 'Mo'], [2, 'Di'], [3, 'Mi'], [4, 'Do'], [5, 'Fr'], [6, 'Sa
 const DEFAULT_STATE = () => ({
   version: 1,
   settings: { weeklyHours: 40, workdays: [1, 2, 3, 4, 5], legalBreak: true, lastBackup: null, bundesland: '' },
-  projects: [], entries: [], absences: [],
+  projects: [], entries: [], absences: [], deleted: {},
 });
 let state = DEFAULT_STATE();
 
@@ -195,19 +196,150 @@ async function load() {
 
 function migrate(s) {
   const d = DEFAULT_STATE();
-  return { ...d, ...s, settings: { ...d.settings, ...(s.settings || {}) } };
+  return { ...d, ...s, settings: { ...d.settings, ...(s.settings || {}) }, deleted: { ...(s.deleted || {}) } };
 }
 
 let saveTimer = null;
 /** Speichert sofort im Hintergrund – wird nach jeder Änderung aufgerufen. */
-function save() {
+function save(fromSync = false) {
+  if (!fromSync) stamp();
   clearTimeout(saveTimer);
   saveTimer = setTimeout(async () => {
     const json = JSON.stringify(state);
     try { localStorage.setItem('zeiterfassung-state', json); } catch (e) {}
     try { if (DB.db) await DB.put('state', JSON.parse(json)); } catch (e) { console.error(e); }
   }, 50);
+  if (!fromSync) Sync.schedule();
 }
+
+// ---------- Änderungen markieren (für den Abgleich zwischen Geräten) ----------
+// Jeder Datensatz bekommt beim Ändern einen Zeitstempel "u". Gelöschte Datensätze landen
+// als Grabstein in state.deleted, damit sie auch auf den anderen Geräten verschwinden.
+const COLLS = ['entries', 'absences', 'projects'];
+let snap = null;
+const settingsSig = st => { const { u, ...rest } = st.settings; return JSON.stringify(rest); };
+function snapshot() {
+  snap = { settings: settingsSig(state) };
+  for (const c of COLLS) { snap[c] = {}; for (const r of state[c]) { const { u, ...rest } = r; snap[c][r.id] = JSON.stringify(rest); } }
+}
+function stamp() {
+  if (!snap) return snapshot();
+  const now = Date.now();
+  if (settingsSig(state) !== snap.settings) state.settings.u = now;
+  for (const c of COLLS) {
+    const seen = new Set();
+    for (const r of state[c]) {
+      seen.add(r.id); const { u, ...rest } = r;
+      if (snap[c][r.id] !== JSON.stringify(rest)) r.u = now;
+    }
+    for (const id in snap[c]) if (!seen.has(id)) state.deleted[id] = now;
+  }
+  snapshot();
+}
+/** Führt zwei Datenstände zusammen: pro Datensatz gewinnt die neueste Änderung. */
+function mergeStates(a, b) {
+  a = migrate(a); b = migrate(b);
+  const out = migrate({ ...a });
+  out.deleted = { ...a.deleted };
+  for (const [id, t] of Object.entries(b.deleted)) out.deleted[id] = Math.max(out.deleted[id] || 0, t);
+  out.settings = (b.settings.u || 0) > (a.settings.u || 0) ? b.settings : a.settings;
+  for (const c of COLLS) {
+    const m = new Map();
+    for (const r of [...a[c], ...b[c]]) { const o = m.get(r.id); if (!o || (r.u || 0) > (o.u || 0)) m.set(r.id, r); }
+    out[c] = [...m.values()].filter(r => !(out.deleted[r.id] >= (r.u || 0)));
+  }
+  // Alte Grabsteine (älter als 1 Jahr) aufräumen
+  const cutoff = Date.now() - 365 * 86400000;
+  for (const id in out.deleted) if (out.deleted[id] < cutoff) delete out.deleted[id];
+  return out;
+}
+const canon = st => JSON.stringify([st.settings, ...COLLS.map(c => [...st[c]].sort((x, y) => x.id < y.id ? -1 : 1)), Object.keys(st.deleted).sort().map(k => [k, st.deleted[k]])]);
+
+// ---------- Cloud-Sync (Supabase, kostenlos) ----------
+const Sync = {
+  status: 'aus', lastSync: null, error: '', busy: false, timer: null, pendingEmail: '',
+  cfg() {
+    const c = window.ZEIT_CONFIG || {};
+    const url = (c.supabaseUrl || localStorage.getItem('zeit-sb-url') || '').trim().replace(/\/+$/, '');
+    const key = (c.supabaseKey || localStorage.getItem('zeit-sb-key') || '').trim();
+    return url && key ? { url, key, builtIn: !!(c.supabaseUrl && c.supabaseKey) } : null;
+  },
+  get session() { try { return JSON.parse(localStorage.getItem('zeit-sb-session') || 'null'); } catch (e) { return null; } },
+  set session(v) { v ? localStorage.setItem('zeit-sb-session', JSON.stringify(v)) : localStorage.removeItem('zeit-sb-session'); },
+  get loggedIn() { return !!(this.cfg() && this.session); },
+  async api(path, opts = {}, auth = true) {
+    const c = this.cfg(); if (!c) throw new Error('Sync nicht eingerichtet');
+    const headers = { apikey: c.key, 'Content-Type': 'application/json', ...(opts.headers || {}) };
+    if (auth) { await this.ensureToken(); headers.Authorization = 'Bearer ' + this.session.access_token; }
+    let r = await fetch(c.url + path, { ...opts, headers });
+    if (r.status === 401 && auth) { await this.refresh(); headers.Authorization = 'Bearer ' + this.session.access_token; r = await fetch(c.url + path, { ...opts, headers }); }
+    const text = await r.text(); let body = null; try { body = text ? JSON.parse(text) : null; } catch (e) { body = text; }
+    if (!r.ok) throw new Error(body?.msg || body?.message || body?.error_description || body?.error || ('Fehler ' + r.status));
+    return body;
+  },
+  async ensureToken() {
+    const s = this.session; if (!s) throw new Error('Nicht angemeldet');
+    if (!s.expires_at || s.expires_at * 1000 - Date.now() < 60000) await this.refresh();
+  },
+  async refresh() {
+    const s = this.session; if (!s?.refresh_token) throw new Error('Nicht angemeldet');
+    try {
+      const r = await this.api('/auth/v1/token?grant_type=refresh_token', { method: 'POST', body: JSON.stringify({ refresh_token: s.refresh_token }) }, false);
+      this.saveSession(r);
+    } catch (e) {
+      if (navigator.onLine && /invalid|not found|expired|revoked/i.test(e.message)) { this.session = null; this.status = 'abgemeldet'; }
+      throw e;
+    }
+  },
+  saveSession(r) {
+    this.session = { access_token: r.access_token, refresh_token: r.refresh_token,
+      expires_at: r.expires_at || Math.floor(Date.now() / 1000) + (r.expires_in || 3600), user: { id: r.user?.id, email: r.user?.email } };
+  },
+  async sendCode(email) {
+    await this.api('/auth/v1/otp', { method: 'POST', body: JSON.stringify({ email, create_user: true }) }, false);
+    this.pendingEmail = email;
+  },
+  async verify(code) {
+    const r = await this.api('/auth/v1/verify', { method: 'POST', body: JSON.stringify({ type: 'email', email: this.pendingEmail, token: code.replace(/\s/g, '') }) }, false);
+    this.saveSession(r); this.pendingEmail = '';
+    await this.sync(); // lokale Daten werden dabei übernommen
+  },
+  logout() { this.session = null; this.status = 'aus'; this.lastSync = null; render(); },
+  schedule(ms = 800) { if (!this.loggedIn) return; clearTimeout(this.timer); this.timer = setTimeout(() => this.sync(), ms); },
+  async sync() {
+    if (!this.loggedIn || this.busy) { if (this.busy) this.schedule(1500); return; }
+    if (!navigator.onLine) { this.status = 'offline'; updateSyncBadge(); return; }
+    this.busy = true; this.status = 'läuft'; updateSyncBadge();
+    try {
+      stamp();
+      const uid = this.session.user.id;
+      const rows = await this.api('/rest/v1/zeit_state?select=data&user_id=eq.' + uid);
+      const remote = rows?.[0]?.data ? migrate(rows[0].data) : null;
+      const merged = remote ? mergeStates(state, remote) : migrate(state);
+      if (!remote || canon(merged) !== canon(remote)) {
+        await this.api('/rest/v1/zeit_state?on_conflict=user_id', { method: 'POST',
+          headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+          body: JSON.stringify({ user_id: uid, data: merged, updated_at: new Date().toISOString() }) });
+      }
+      if (canon(merged) !== canon(state)) {
+        state = merged; snapshot(); save(true);
+        if (!$('.sheet-bg')) render();
+      }
+      this.status = 'ok'; this.error = ''; this.lastSync = Date.now();
+    } catch (e) {
+      this.status = this.session ? 'fehler' : 'abgemeldet'; this.error = e.message;
+    } finally { this.busy = false; updateSyncBadge(); }
+  },
+};
+function syncText() {
+  if (!Sync.cfg()) return '';
+  if (!Sync.session) return '☁︎ Nicht angemeldet';
+  if (Sync.status === 'läuft') return '☁︎ Synchronisiere …';
+  if (Sync.status === 'offline') return '☁︎ Offline – wird später synchronisiert';
+  if (Sync.status === 'fehler') return '⚠︎ Sync-Fehler: ' + Sync.error;
+  return Sync.lastSync ? '☁︎ Synchronisiert ' + fmtTime(Sync.lastSync) : '☁︎ Verbunden';
+}
+function updateSyncBadge() { document.querySelectorAll('.syncbadge').forEach(el => el.textContent = syncText()); }
 /** Änderung durchführen, speichern, neu zeichnen. */
 function commit(fn) { fn(); save(); render(); }
 
@@ -335,7 +467,7 @@ function render() {
   renderTabs();
   const views = { today: viewToday, month: viewMonth, absence: viewAbsence, projects: viewProjects, settings: viewSettings };
   // Eingabefeld mit Fokus nicht während des Tippens zerstören
-  if (document.activeElement?.matches?.('#app input[type=text], #app textarea')) return;
+  if (document.activeElement?.matches?.('#app input[type=text], #app input[type=email], #app input[type=url], #app .keep, #app textarea')) return;
   $('#app').innerHTML = views[tab]();
 }
 
@@ -368,7 +500,7 @@ function viewToday() {
 
   const es = entriesOn(now);
   return `<h1>Heute</h1>
-  <div class="small muted" style="margin:-8px 4px 0">${fmtDate(now)}</div>
+  <div class="small muted" style="margin:-8px 4px 0">${fmtDate(now)} <span class="syncbadge" style="float:right">${syncText()}</span></div>
   <div class="ring">
     <svg width="240" height="240"><defs><linearGradient id="pg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ffb3d4"/><stop offset="1" stop-color="#ff3d8f"/></linearGradient></defs><circle cx="120" cy="120" r="105" stroke="var(--line)" stroke-width="16" fill="none"/>
     <circle id="ringbar" cx="120" cy="120" r="105" stroke="${color}" stroke-width="16" fill="none" stroke-linecap="round"
@@ -600,6 +732,8 @@ const projRow = (p, ms) => `<div class="row">
 function viewSettings() {
   const s = settings();
   return `<h1>Einstellungen</h1>
+  <h2>Cloud-Sync</h2>
+  ${syncSettings()}
   <h2>Arbeitszeit</h2>
   <div class="card">
     <div class="row"><span class="grow">Wochenstunden</span><input id="weekly" type="number" inputmode="decimal" step="0.5" min="0" max="80" value="${s.weeklyHours}" style="width:80px"> h</div>
@@ -622,6 +756,53 @@ function viewSettings() {
   <div class="hint">Alle Daten werden bei jeder Aktion automatisch auf diesem Gerät gespeichert. Die Sicherung ist eine Datei, die du über „In Dateien sichern“ in iCloud Drive ablegen kannst – z. B. für ein neues Handy.
     ${s.lastBackup ? `<br>Letzte Sicherung: ${fmtDate(s.lastBackup)} ${fmtTime(s.lastBackup)}` : ''}</div>
   <div class="hint">${state.entries.length} Einträge · ${state.absences.length} Abwesenheitstage · ${state.projects.length} Projekte</div>`;
+}
+
+function syncSettings() {
+  const c = Sync.cfg(); const s = Sync.session;
+  if (!c) return `<div class="card">
+    <div class="row"><input type="url" id="sburl" placeholder="Supabase Project URL" autocapitalize="off" autocorrect="off"></div>
+    <div class="row"><input type="text" id="sbkey" placeholder="Publishable / anon key" autocapitalize="off" autocorrect="off" spellcheck="false"></div>
+    <div class="row"><button data-act="sbsave">Verbinden</button></div></div>
+    <div class="hint">Mit Cloud-Sync liegen deine Daten zusätzlich in deiner kostenlosen Supabase-Datenbank und sind auf Handy und Mac gleich.</div>`;
+  if (!s) return `<div class="card">
+    ${Sync.pendingEmail ? `
+      <div class="row"><span class="grow small">Code an ${esc(Sync.pendingEmail)} gesendet</span><button data-act="sbcancel" class="small">Andere E-Mail</button></div>
+      <div class="row"><input type="text" class="keep" id="sbcode" inputmode="numeric" autocomplete="one-time-code" placeholder="Code aus der E-Mail"></div>
+      <div class="row"><button data-act="sbverify"><b>Anmelden</b></button></div>`
+    : `<div class="row"><input type="email" id="sbemail" placeholder="Deine E-Mail-Adresse" autocomplete="email" autocapitalize="off"></div>
+      <div class="row"><button data-act="sbsend">Anmeldecode senden</button></div>`}
+    ${!c.builtIn ? '<div class="row"><button class="danger small" data-act="sbreset">Supabase-Verbindung entfernen</button></div>' : ''}
+    </div>
+    <div class="hint">Du bekommst einen Code per E-Mail. Deine bisherigen Daten auf diesem Gerät werden beim ersten Anmelden übernommen.</div>`;
+  return `<div class="card">
+    <div class="row"><span class="grow">Angemeldet</span><span class="small muted">${esc(s.user?.email || '')}</span></div>
+    <div class="row"><span class="grow syncbadge small">${syncText()}</span><button data-act="sbsync">Jetzt</button></div>
+    <div class="row"><button class="danger" data-act="sblogout">Abmelden</button></div></div>
+    <div class="hint">Jede Änderung wird automatisch synchronisiert. Ohne Internet arbeitet die App normal weiter und gleicht später ab.</div>`;
+}
+async function sbAction(kind) {
+  // Werte vor dem Blur lesen ist nicht nötig: Felder bleiben im DOM, bis neu gezeichnet wird.
+  document.activeElement?.blur?.();
+  try {
+    if (kind === 'sbsave') {
+      const url = $('#sburl').value.trim(), key = $('#sbkey').value.trim();
+      if (!/^https:\/\/.+/.test(url) || key.length < 20) return toast('Bitte URL und Schlüssel prüfen');
+      localStorage.setItem('zeit-sb-url', url); localStorage.setItem('zeit-sb-key', key); render();
+    }
+    if (kind === 'sbreset') { localStorage.removeItem('zeit-sb-url'); localStorage.removeItem('zeit-sb-key'); render(); }
+    if (kind === 'sbsend') {
+      const email = $('#sbemail').value.trim(); if (!/.+@.+\..+/.test(email)) return toast('Bitte E-Mail prüfen');
+      document.activeElement?.blur(); await Sync.sendCode(email); toast('Code gesendet – schau in dein Postfach'); render();
+    }
+    if (kind === 'sbcancel') { Sync.pendingEmail = ''; render(); }
+    if (kind === 'sbverify') {
+      const code = $('#sbcode').value.trim(); if (code.length < 6) return toast('Bitte den Code eingeben');
+      document.activeElement?.blur(); await Sync.verify(code); toast('Angemeldet – Daten werden synchronisiert'); render();
+    }
+    if (kind === 'sbsync') await Sync.sync();
+    if (kind === 'sblogout') { if (confirm('Abmelden? Die Daten bleiben auf diesem Gerät gespeichert.')) Sync.logout(); }
+  } catch (e) { alert('Das hat nicht geklappt: ' + e.message); }
 }
 
 // ---------- Dialoge ----------
@@ -759,6 +940,8 @@ document.addEventListener('click', ev => {
   if (ds.tab) { tab = ds.tab; openDay = null; render(); window.scrollTo(0, 0); return; }
   if (ds.act) {
     ({ start: act.start, pause: act.pause, resume: act.resume, stop: act.stop, csv: exportCSV, csvweek: exportWeekCSV, backup,
+       sbsave: () => sbAction('sbsave'), sbreset: () => sbAction('sbreset'), sbsend: () => sbAction('sbsend'), sbcancel: () => sbAction('sbcancel'),
+       sbverify: () => sbAction('sbverify'), sbsync: () => sbAction('sbsync'), sblogout: () => sbAction('sblogout'),
        addabsence: () => addAbsence(), addproj: addProject })[ds.act]?.();
     return;
   }
@@ -796,7 +979,12 @@ document.addEventListener('change', ev => {
   if (t.id === 'restore' && t.files[0]) restore(t.files[0]);
 });
 
-document.addEventListener('keydown', ev => { if (ev.key === 'Enter' && ev.target.id === 'newproj') { ev.target.blur(); addProject(); } });
+document.addEventListener('keydown', ev => {
+  if (ev.key !== 'Enter') return;
+  if (ev.target.id === 'newproj') { ev.target.blur(); addProject(); }
+  if (ev.target.id === 'sbemail') sbAction('sbsend');
+  if (ev.target.id === 'sbcode') sbAction('sbverify');
+});
 
 function addProject() {
   const inp = $('#newproj'); const name = inp?.value.trim(); if (!name) return;
@@ -805,15 +993,20 @@ function addProject() {
 }
 
 // Beim Zurückkehren in die App (z. B. nach Stunden im Hintergrund) neu berechnen.
-document.addEventListener('visibilitychange', () => { if (!document.hidden) render(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { render(); Sync.schedule(100); } });
+window.addEventListener('online', () => Sync.schedule(100));
+window.addEventListener('focus', () => Sync.schedule(300));
 // Andere geöffnete Tabs/Fenster mit derselben App synchron halten.
-window.addEventListener('storage', e => { if (e.key === 'zeiterfassung-state' && e.newValue) { state = migrate(JSON.parse(e.newValue)); render(); } });
+window.addEventListener('storage', e => { if (e.key === 'zeiterfassung-state' && e.newValue) { state = migrate(JSON.parse(e.newValue)); snapshot(); render(); } });
 
 // ---------- Start ----------
 (async () => {
   await load();
+  snapshot();
   render();
   setInterval(tick, 1000);
+  Sync.schedule(200);
+  setInterval(() => { if (!document.hidden) Sync.sync(); }, 60000);
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => {});
 })();
 </script>

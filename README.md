@@ -17,3 +17,13 @@ Alle Daten bleiben lokal auf dem Gerät (IndexedDB) und werden bei jeder Aktion 
 1. Die Pages-Adresse in **Safari** öffnen.
 2. Teilen-Symbol → **Zum Home-Bildschirm**.
 3. Die App ab jetzt immer über das Symbol auf dem Home-Bildschirm öffnen.
+
+## Cloud-Sync (optional, kostenlos über Supabase)
+
+Mit Cloud-Sync sind die Daten auf iPhone und Mac gleich. Jede Änderung wird automatisch übertragen; ohne Internet arbeitet die App lokal weiter und gleicht später ab. Pro Datensatz gewinnt die neueste Änderung, Löschungen werden mit übertragen.
+
+1. Kostenloses Projekt auf [supabase.com](https://supabase.com) anlegen.
+2. Im **SQL Editor** den Inhalt von [`supabase/setup.sql`](supabase/setup.sql) ausführen (Tabelle + Row-Level-Security).
+3. Unter **Authentication › Emails** in den Vorlagen „Confirm signup“ und „Magic Link“ den Code `{{ .Token }}` einfügen, damit die Anmeldung per Code in der Homescreen-App funktioniert.
+4. **Project URL** und **Publishable key** (bzw. „anon key“) in `config.js` eintragen – oder in der App unter Einstellungen › Cloud-Sync.
+5. In der App mit der eigenen E-Mail anmelden. Vorhandene Daten auf dem Gerät werden übernommen.
