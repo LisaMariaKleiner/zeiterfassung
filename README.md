@@ -24,6 +24,6 @@ Mit Cloud-Sync sind die Daten auf iPhone und Mac gleich. Jede Änderung wird aut
 
 1. Kostenloses Projekt auf [supabase.com](https://supabase.com) anlegen.
 2. Im **SQL Editor** den Inhalt von [`supabase/setup.sql`](supabase/setup.sql) ausführen (Tabelle + Row-Level-Security).
-3. Unter **Authentication › Emails** in den Vorlagen „Confirm signup“ und „Magic Link“ den Code `{{ .Token }}` einfügen, damit die Anmeldung per Code in der Homescreen-App funktioniert.
+3. Unter **Authentication › Users** über **Add user › Create new user** einen Benutzer mit E-Mail und Passwort anlegen, Haken bei **Auto Confirm User**. (Es wird keine E-Mail verschickt.)
 4. **Project URL** und **Publishable key** (bzw. „anon key“) in `config.js` eintragen – oder in der App unter Einstellungen › Cloud-Sync.
-5. In der App mit der eigenen E-Mail anmelden. Vorhandene Daten auf dem Gerät werden übernommen.
+5. In der App mit E-Mail und Passwort anmelden. Vorhandene Daten auf dem Gerät werden übernommen.

@@ -257,7 +257,7 @@ const canon = st => JSON.stringify([st.settings, ...COLLS.map(c => [...st[c]].so
 
 // ---------- Cloud-Sync (Supabase, kostenlos) ----------
 const Sync = {
-  status: 'aus', lastSync: null, error: '', busy: false, timer: null, pendingEmail: '',
+  status: 'aus', lastSync: null, error: '', busy: false, timer: null,
   cfg() {
     const c = window.ZEIT_CONFIG || {};
     const url = (c.supabaseUrl || localStorage.getItem('zeit-sb-url') || '').trim().replace(/\/+$/, '');
@@ -295,13 +295,9 @@ const Sync = {
     this.session = { access_token: r.access_token, refresh_token: r.refresh_token,
       expires_at: r.expires_at || Math.floor(Date.now() / 1000) + (r.expires_in || 3600), user: { id: r.user?.id, email: r.user?.email } };
   },
-  async sendCode(email) {
-    await this.api('/auth/v1/otp', { method: 'POST', body: JSON.stringify({ email, create_user: true }) }, false);
-    this.pendingEmail = email;
-  },
-  async verify(code) {
-    const r = await this.api('/auth/v1/verify', { method: 'POST', body: JSON.stringify({ type: 'email', email: this.pendingEmail, token: code.replace(/\s/g, '') }) }, false);
-    this.saveSession(r); this.pendingEmail = '';
+  async login(email, password) {
+    const r = await this.api('/auth/v1/token?grant_type=password', { method: 'POST', body: JSON.stringify({ email, password }) }, false);
+    this.saveSession(r);
     await this.sync(); // lokale Daten werden dabei übernommen
   },
   logout() { this.session = null; this.status = 'aus'; this.lastSync = null; render(); },
@@ -766,15 +762,12 @@ function syncSettings() {
     <div class="row"><button data-act="sbsave">Verbinden</button></div></div>
     <div class="hint">Mit Cloud-Sync liegen deine Daten zusätzlich in deiner kostenlosen Supabase-Datenbank und sind auf Handy und Mac gleich.</div>`;
   if (!s) return `<div class="card">
-    ${Sync.pendingEmail ? `
-      <div class="row"><span class="grow small">Code an ${esc(Sync.pendingEmail)} gesendet</span><button data-act="sbcancel" class="small">Andere E-Mail</button></div>
-      <div class="row"><input type="text" class="keep" id="sbcode" inputmode="numeric" autocomplete="one-time-code" placeholder="Code aus der E-Mail"></div>
-      <div class="row"><button data-act="sbverify"><b>Anmelden</b></button></div>`
-    : `<div class="row"><input type="email" id="sbemail" placeholder="Deine E-Mail-Adresse" autocomplete="email" autocapitalize="off"></div>
-      <div class="row"><button data-act="sbsend">Anmeldecode senden</button></div>`}
+    <div class="row"><input type="email" id="sbemail" placeholder="E-Mail" autocomplete="username" autocapitalize="off"></div>
+    <div class="row"><input type="password" id="sbpass" class="keep" placeholder="Passwort" autocomplete="current-password" style="text-align:left;max-width:none;width:100%"></div>
+    <div class="row"><button data-act="sblogin"><b>Anmelden</b></button></div>
     ${!c.builtIn ? '<div class="row"><button class="danger small" data-act="sbreset">Supabase-Verbindung entfernen</button></div>' : ''}
     </div>
-    <div class="hint">Du bekommst einen Code per E-Mail. Deine bisherigen Daten auf diesem Gerät werden beim ersten Anmelden übernommen.</div>`;
+    <div class="hint">Melde dich mit dem Benutzer an, den du in Supabase angelegt hast. Deine bisherigen Daten auf diesem Gerät werden beim ersten Anmelden übernommen.</div>`;
   return `<div class="card">
     <div class="row"><span class="grow">Angemeldet</span><span class="small muted">${esc(s.user?.email || '')}</span></div>
     <div class="row"><span class="grow syncbadge small">${syncText()}</span><button data-act="sbsync">Jetzt</button></div>
@@ -791,18 +784,14 @@ async function sbAction(kind) {
       localStorage.setItem('zeit-sb-url', url); localStorage.setItem('zeit-sb-key', key); render();
     }
     if (kind === 'sbreset') { localStorage.removeItem('zeit-sb-url'); localStorage.removeItem('zeit-sb-key'); render(); }
-    if (kind === 'sbsend') {
-      const email = $('#sbemail').value.trim(); if (!/.+@.+\..+/.test(email)) return toast('Bitte E-Mail prüfen');
-      document.activeElement?.blur(); await Sync.sendCode(email); toast('Code gesendet – schau in dein Postfach'); render();
-    }
-    if (kind === 'sbcancel') { Sync.pendingEmail = ''; render(); }
-    if (kind === 'sbverify') {
-      const code = $('#sbcode').value.trim(); if (code.length < 6) return toast('Bitte den Code eingeben');
-      document.activeElement?.blur(); await Sync.verify(code); toast('Angemeldet – Daten werden synchronisiert'); render();
+    if (kind === 'sblogin') {
+      const email = $('#sbemail').value.trim(), pw = $('#sbpass').value;
+      if (!/.+@.+\..+/.test(email) || !pw) return toast('Bitte E-Mail und Passwort eingeben');
+      await Sync.login(email, pw); toast('Angemeldet – Daten werden synchronisiert'); render();
     }
     if (kind === 'sbsync') await Sync.sync();
     if (kind === 'sblogout') { if (confirm('Abmelden? Die Daten bleiben auf diesem Gerät gespeichert.')) Sync.logout(); }
-  } catch (e) { alert('Das hat nicht geklappt: ' + e.message); }
+  } catch (e) { alert('Das hat nicht geklappt: ' + (/invalid login/i.test(e.message) ? 'E-Mail oder Passwort falsch.' : e.message)); }
 }
 
 // ---------- Dialoge ----------
@@ -940,8 +929,8 @@ document.addEventListener('click', ev => {
   if (ds.tab) { tab = ds.tab; openDay = null; render(); window.scrollTo(0, 0); return; }
   if (ds.act) {
     ({ start: act.start, pause: act.pause, resume: act.resume, stop: act.stop, csv: exportCSV, csvweek: exportWeekCSV, backup,
-       sbsave: () => sbAction('sbsave'), sbreset: () => sbAction('sbreset'), sbsend: () => sbAction('sbsend'), sbcancel: () => sbAction('sbcancel'),
-       sbverify: () => sbAction('sbverify'), sbsync: () => sbAction('sbsync'), sblogout: () => sbAction('sblogout'),
+       sbsave: () => sbAction('sbsave'), sbreset: () => sbAction('sbreset'), sblogin: () => sbAction('sblogin'),
+       sbsync: () => sbAction('sbsync'), sblogout: () => sbAction('sblogout'),
        addabsence: () => addAbsence(), addproj: addProject })[ds.act]?.();
     return;
   }
@@ -982,8 +971,7 @@ document.addEventListener('change', ev => {
 document.addEventListener('keydown', ev => {
   if (ev.key !== 'Enter') return;
   if (ev.target.id === 'newproj') { ev.target.blur(); addProject(); }
-  if (ev.target.id === 'sbemail') sbAction('sbsend');
-  if (ev.target.id === 'sbcode') sbAction('sbverify');
+  if (ev.target.id === 'sbpass') sbAction('sblogin');
 });
 
 function addProject() {
