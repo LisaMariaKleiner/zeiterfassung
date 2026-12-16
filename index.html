@@ -73,6 +73,15 @@ nav svg { width: 26px; height: 26px; }
 .day.off { color: var(--muted); }
 .day .bal { font-size: 12px; min-width: 50px; text-align: right; }
 .daydetail { padding: 4px 16px 10px 24px; background: color-mix(in srgb, var(--bg) 50%, var(--card)); border-bottom: 0.5px solid var(--line); }
+.chart { display: flex; gap: 6px; align-items: stretch; height: 170px; }
+.chart .col { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 4px; cursor: pointer; }
+.chart .val { font-size: 11px; color: var(--muted); height: 14px; }
+.chart .barwrap { position: relative; flex: 1; width: 100%; max-width: 34px; background: var(--line); border-radius: 8px; overflow: hidden; }
+.chart .bar { position: absolute; bottom: 0; left: 0; right: 0; background: linear-gradient(180deg, #ffc1dc, var(--accent2)); border-radius: 8px 8px 0 0; }
+.chart .bar.done { background: linear-gradient(180deg, var(--accent), #b8165a); }
+.chart .target { position: absolute; left: -2px; right: -2px; border-top: 2px dashed var(--muted); z-index: 1; }
+.chart .lbl { font-size: 12px; color: var(--muted); text-align: center; line-height: 1.2; min-height: 30px; }
+.chart .lbl.today { color: var(--accent); font-weight: 700; }
 .weekdays { display: flex; gap: 6px; flex-wrap: wrap; }
 .weekdays button { width: 40px; height: 36px; border-radius: 9px; background: var(--line); color: var(--text); font-size: 15px; }
 .weekdays button.on { background: var(--accent); color: var(--ontint); font-weight: 700; }
@@ -137,7 +146,7 @@ const WEEKDAYS = [[1, 'Mo'], [2, 'Di'], [3, 'Mi'], [4, 'Do'], [5, 'Fr'], [6, 'Sa
 // ---------- Speicher (IndexedDB, automatisch) ----------
 const DEFAULT_STATE = () => ({
   version: 1,
-  settings: { weeklyHours: 40, workdays: [1, 2, 3, 4, 5], legalBreak: true, lastBackup: null },
+  settings: { weeklyHours: 40, workdays: [1, 2, 3, 4, 5], legalBreak: true, lastBackup: null, bundesland: '' },
   projects: [], entries: [], absences: [],
 });
 let state = DEFAULT_STATE();
@@ -206,7 +215,55 @@ function commit(fn) { fn(); save(); render(); }
 const settings = () => state.settings;
 const dailyTarget = () => settings().weeklyHours / Math.max(1, settings().workdays.length) * 3600000;
 const isWorkday = d => settings().workdays.includes(new Date(d).getDay());
-const absenceOn = d => state.absences.find(a => a.day === dayKey(d));
+/** Gespeicherte Abwesenheit oder – falls keine – gesetzlicher Feiertag des Bundeslands. */
+const absenceOn = d => state.absences.find(a => a.day === dayKey(d)) || holidayAbsence(d);
+function holidayAbsence(d) {
+  const name = holidaysFor(new Date(d).getFullYear())[dayKey(d)];
+  return name ? { id: null, day: dayKey(d), kind: 'holiday', half: false, note: name, auto: true } : null;
+}
+
+// ---------- Feiertage je Bundesland ----------
+const STATES = { '': 'Keine Feiertage', BW: 'Baden-Württemberg', BY: 'Bayern', BE: 'Berlin', BB: 'Brandenburg', HB: 'Bremen',
+  HH: 'Hamburg', HE: 'Hessen', MV: 'Mecklenburg-Vorpommern', NI: 'Niedersachsen', NW: 'Nordrhein-Westfalen',
+  RP: 'Rheinland-Pfalz', SL: 'Saarland', SN: 'Sachsen', ST: 'Sachsen-Anhalt', SH: 'Schleswig-Holstein', TH: 'Thüringen' };
+function easter(y) { // Gaußsche Osterformel (gregorianisch)
+  const a = y % 19, b = Math.floor(y / 100), c = y % 100, d = Math.floor(b / 4), e = b % 4, f = Math.floor((b + 8) / 25),
+    g = Math.floor((b - f + 1) / 3), h = (19 * a + b - d - g + 15) % 30, i = Math.floor(c / 4), k = c % 4,
+    l = (32 + 2 * e + 2 * i - h - k) % 7, m = Math.floor((a + 11 * h + 22 * l) / 451),
+    month = Math.floor((h + l - 7 * m + 114) / 31), day = ((h + l - 7 * m + 114) % 31) + 1;
+  return new Date(y, month - 1, day);
+}
+const holidayCache = {};
+function holidaysFor(y) {
+  const st = state.settings.bundesland || '';
+  const key = y + st; if (holidayCache[key]) return holidayCache[key];
+  const out = {}; if (!st) return (holidayCache[key] = out);
+  const E = easter(y);
+  const rel = n => { const d = new Date(E); d.setDate(d.getDate() + n); return d; };
+  const add = (date, name, states) => { if (!states || states.includes(st)) out[dayKey(date)] = name; };
+  // Buß- und Bettag: Mittwoch vor dem 23. November
+  const bb = new Date(y, 10, 22); while (bb.getDay() !== 3) bb.setDate(bb.getDate() - 1);
+  add(new Date(y, 0, 1), 'Neujahr');
+  add(new Date(y, 0, 6), 'Heilige Drei Könige', ['BW', 'BY', 'ST']);
+  add(new Date(y, 2, 8), 'Internationaler Frauentag', ['BE', 'MV']);
+  add(rel(-2), 'Karfreitag');
+  add(rel(0), 'Ostersonntag', ['BB']);
+  add(rel(1), 'Ostermontag');
+  add(new Date(y, 4, 1), 'Tag der Arbeit');
+  add(rel(39), 'Christi Himmelfahrt');
+  add(rel(49), 'Pfingstsonntag', ['BB']);
+  add(rel(50), 'Pfingstmontag');
+  add(rel(60), 'Fronleichnam', ['BW', 'BY', 'HE', 'NW', 'RP', 'SL']);
+  add(new Date(y, 7, 15), 'Mariä Himmelfahrt', ['SL']);
+  add(new Date(y, 8, 20), 'Weltkindertag', ['TH']);
+  add(new Date(y, 9, 3), 'Tag der Deutschen Einheit');
+  add(new Date(y, 9, 31), 'Reformationstag', ['BB', 'HB', 'HH', 'MV', 'NI', 'SN', 'ST', 'SH', 'TH']);
+  add(new Date(y, 10, 1), 'Allerheiligen', ['BW', 'BY', 'NW', 'RP', 'SL']);
+  add(bb, 'Buß- und Bettag', ['SN']);
+  add(new Date(y, 11, 25), '1. Weihnachtstag');
+  add(new Date(y, 11, 26), '2. Weihnachtstag');
+  return (holidayCache[key] = out);
+}
 const legalBreak = work => work > 9 * 3600000 ? 45 * 60000 : work > 6 * 3600000 ? 30 * 60000 : 0;
 
 const pauseMs = (e, now = Date.now()) => (e.pauses || []).reduce((s, p) => s + Math.max(0, (p.end ?? now) - p.start), 0);
@@ -263,7 +320,7 @@ const ICONS = {
   projects: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
   settings: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>',
 };
-const TABS = [['today', 'Heute'], ['month', 'Monat'], ['absence', 'Abwesenheit'], ['projects', 'Projekte'], ['settings', 'Einstellungen']];
+const TABS = [['today', 'Heute'], ['month', 'Übersicht'], ['absence', 'Abwesenheit'], ['projects', 'Projekte'], ['settings', 'Einstellungen']];
 let tab = 'today';
 let month = startOfDay(new Date()); month.setDate(1);
 let openDay = null;
@@ -307,7 +364,7 @@ function viewToday() {
   let endLine;
   if (s.expectedEnd) endLine = `🏁 Voraussichtliches Ende: <b class="num">${fmtTime(s.expectedEnd)}</b>${!r ? '<div class="small muted">(wenn du jetzt startest)</div>' : r && activePause(r) ? '<div class="small muted">(verschiebt sich während der Pause)</div>' : ''}`;
   else if (s.target > 0) endLine = '<span class="pos">✔︎ Soll erfüllt</span>';
-  else endLine = `<span class="muted">${a ? KINDS[a.kind].icon + ' ' + KINDS[a.kind].title : 'Heute ist kein Arbeitstag'}</span>`;
+  else endLine = `<span class="muted">${a ? KINDS[a.kind].icon + ' ' + (a.auto ? esc(a.note) : KINDS[a.kind].title) : 'Heute ist kein Arbeitstag'}</span>`;
 
   const es = entriesOn(now);
   return `<h1>Heute</h1>
@@ -372,12 +429,22 @@ function backupReminder() {
 }
 
 // ---------- Ansicht: Monat ----------
-function monthReport(m, projectId = '') {
-  const days = []; const d = new Date(m); const now = Date.now();
+function monthDays(m) { const out = []; const d = new Date(m); while (d.getMonth() === m.getMonth()) { out.push(new Date(d)); d.setDate(d.getDate() + 1); } return out; }
+function weekStart(d) { d = startOfDay(d); d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); return d; }
+function weekDays(w) { return Array.from({ length: 7 }, (_, i) => { const d = new Date(w); d.setDate(d.getDate() + i); return d; }); }
+function weekNo(d) { // ISO-Kalenderwoche
+  const t = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate())); const day = t.getUTCDay() || 7;
+  t.setUTCDate(t.getUTCDate() + 4 - day); const y0 = new Date(Date.UTC(t.getUTCFullYear(), 0, 1));
+  return Math.ceil(((t - y0) / 86400000 + 1) / 7);
+}
+const monthReport = (m, projectId = '') => periodReport(monthDays(m), projectId);
+
+function periodReport(dates, projectId = '') {
+  const days = []; const now = Date.now();
   const perProject = {};
   // Soll erst ab dem ersten erfassten Tag zählen (keine Minusstunden vor Beginn der Nutzung).
   const firstUse = Math.min(...state.entries.map(e => startOfDay(e.start).getTime()), ...state.absences.map(a => keyToDate(a.day).getTime()), Infinity);
-  while (d.getMonth() === m.getMonth()) {
+  for (const d of dates) {
     const es = entriesOn(d).filter(e => !projectId || e.projectId === projectId);
     es.forEach(e => { const n = project(e.projectId)?.name || 'Ohne Projekt'; perProject[n] = (perProject[n] || 0) + netMs(e, now); });
     const future = d.getTime() > now || d.getTime() < firstUse;
@@ -386,61 +453,100 @@ function monthReport(m, projectId = '') {
     const worked = es.reduce((s, e) => s + netMs(e, now), 0);
     const ends = es.map(e => e.end).filter(Boolean);
     days.push({ date: new Date(d), es, worked, credit, target, total: worked + credit, balance: worked + credit - target,
+      plan: !projectId ? targetOn(d) + creditOn(d) : 0,
       pause: es.reduce((s, e) => s + pauseMs(e, now), 0), absence: absenceOn(d), first: es[0]?.start, last: ends.length ? Math.max(...ends) : null,
       projects: [...new Set(es.map(e => project(e.projectId)?.name).filter(Boolean))] });
-    d.setDate(d.getDate() + 1);
   }
   const sum = k => days.reduce((s, x) => s + x[k], 0);
   const count = kind => days.reduce((s, x) => s + (x.absence?.kind === kind ? (x.absence.half ? 0.5 : 1) : 0), 0);
-  return { days, worked: sum('worked'), credit: sum('credit'), target: sum('target'), total: sum('total'), balance: sum('balance'),
+  return { days, worked: sum('worked'), credit: sum('credit'), target: sum('target'), total: sum('total'), balance: sum('balance'), plan: sum('plan'),
     vacation: count('vacation'), sick: count('sick'), perProject: Object.entries(perProject).sort((a, b) => b[1] - a[1]) };
 }
 let monthProject = '';
+let overviewMode = 'week';
+let week = weekStart(new Date());
 
-function viewMonth() {
-  const rep = monthReport(month, monthProject);
-  return `<h1>Monat</h1>
-  <div class="card">
-    <div class="monthnav"><button data-month="-1">‹</button><span>${fmtMonth(month)}</span><button data-month="1">›</button></div>
-    <div class="row"><span class="grow">Projekt</span><select id="monthproj">${projectOptions(monthProject, 'Alle')}</select></div>
-  </div>
-  <h2>Summe</h2>
-  <div class="card">
+function summaryCard(rep, label) {
+  return `<div class="card">
     <div class="row"><span class="grow">Gearbeitet</span><span class="num">${hm(rep.worked)} h <span class="muted small">(${dec(rep.worked)})</span></span></div>
     ${!monthProject ? `
-    <div class="row"><span class="grow">Gutschrift Urlaub/Krank</span><span class="num">${hm(rep.credit)} h</span></div>
+    <div class="row"><span class="grow">Gutschrift Urlaub/Krank/Feiertag</span><span class="num">${hm(rep.credit)} h</span></div>
     <div class="row"><span class="grow"><b>Gesamt</b></span><span class="num"><b>${hm(rep.total)} h</b> <span class="muted small">(${dec(rep.total)})</span></span></div>
-    <div class="row"><span class="grow">Soll bis heute</span><span class="num">${hm(rep.target)} h</span></div>
-    <div class="row"><span class="grow">Saldo</span><span class="num ${rep.balance >= 0 ? 'pos' : 'neg'}">${hm(rep.balance, true)} h</span></div>
+    <div class="row"><span class="grow">Soll ${label}</span><span class="num">${hm(rep.plan)} h</span></div>
+    <div class="row"><span class="grow">Saldo bis heute</span><span class="num ${rep.balance >= 0 ? 'pos' : 'neg'}">${hm(rep.balance, true)} h</span></div>
     ${rep.vacation ? `<div class="row"><span class="grow">🌴 Urlaubstage</span><span>${rep.vacation.toLocaleString('de-DE')}</span></div>` : ''}
     ${rep.sick ? `<div class="row"><span class="grow">🤒 Krankheitstage</span><span>${rep.sick.toLocaleString('de-DE')}</span></div>` : ''}` : ''}
     ${rep.perProject.length > 1 || monthProject ? rep.perProject.map(([n, ms]) => `<div class="row"><span class="grow muted">${esc(n)}</span><span class="num">${hm(ms)} h</span></div>`).join('') : ''}
+  </div>`;
+}
+
+function dayRows(rep) {
+  return rep.days.map(x => {
+    const k = dayKey(x.date); const off = x.target === 0 && x.total === 0;
+    return `<div class="day ${off ? 'off' : ''}" data-day="${k}">
+      <span class="num" style="white-space:nowrap">${fmtDay(x.date)}</span>
+      <span class="small num">${x.absence ? KINDS[x.absence.kind].icon + (x.absence.half ? '½ ' : ' ') : ''}${x.first ? fmtTime(x.first) + '–' + (x.last ? fmtTime(x.last) : '…') : ''}</span>
+      <b class="num">${x.total || x.target ? hm(x.total) : ''}</b>
+      <span class="bal num ${x.balance >= 0 ? 'pos' : 'neg'}">${x.total || x.target ? hm(x.balance, true) : ''}</span>
+    </div>
+    ${openDay === k ? `<div class="daydetail">${x.absence ? `<div class="row small">${KINDS[x.absence.kind].icon} ${x.absence.auto ? esc(x.absence.note) : KINDS[x.absence.kind].title + (x.absence.note ? ' · ' + esc(x.absence.note) : '')}</div>` : ''}${x.es.map(e => entryRow(e)).join('')}
+      <div class="row"><button data-new="${k}">＋ Eintrag</button><span class="grow"></span><button data-absence-day="${k}">Abwesenheit</button></div></div>` : ''}`;
+  }).join('');
+}
+
+function weekChart(rep) {
+  const max = Math.max(...rep.days.map(x => Math.max(x.total, x.plan)), dailyTarget(), 1);
+  const today = dayKey(new Date());
+  return `<div class="card" style="padding:16px 12px 10px"><div class="chart">
+    ${rep.days.map(x => {
+      const h = Math.round(x.total / max * 100), t = Math.round(x.plan / max * 100);
+      const cls = x.plan && x.total >= x.plan ? 'done' : '';
+      return `<div class="col" data-day="${dayKey(x.date)}">
+        <div class="val num">${x.total ? hm(x.total) : ''}</div>
+        <div class="barwrap">${x.plan ? `<div class="target" style="bottom:${t}%"></div>` : ''}<div class="bar ${cls}" style="height:${h}%"></div></div>
+        <div class="lbl ${dayKey(x.date) === today ? 'today' : ''}">${x.date.toLocaleDateString('de-DE', { weekday: 'short' }).replace('.', '')}${x.absence ? '<br>' + KINDS[x.absence.kind].icon : ''}</div>
+      </div>`;
+    }).join('')}
+  </div></div>`;
+}
+
+function viewMonth() {
+  const seg = `<div class="seg" style="margin:0 0 12px"><button data-mode="week" class="${overviewMode === 'week' ? 'on' : ''}">Woche</button><button data-mode="month" class="${overviewMode === 'month' ? 'on' : ''}">Monat</button></div>`;
+  const proj = `<div class="row"><span class="grow">Projekt</span><select id="monthproj">${projectOptions(monthProject, 'Alle')}</select></div>`;
+  if (overviewMode === 'week') {
+    const rep = periodReport(weekDays(week), monthProject);
+    const end = new Date(week); end.setDate(end.getDate() + 6);
+    return `<h1>Übersicht</h1>${seg}
+    <div class="card">
+      <div class="monthnav"><button data-week="-1">‹</button><span>KW ${weekNo(week)} · ${fmtDay(week).replace(/^\S+\s/, '')} – ${fmtDay(end).replace(/^\S+\s/, '')}${end.getFullYear()}</span><button data-week="1">›</button></div>
+      ${proj}
+    </div>
+    <h2>Woche</h2>${weekChart(rep)}
+    <h2>Summe</h2>${summaryCard(rep, 'der Woche')}
+    <div style="height:12px"></div>
+    <button class="btn secondary" data-act="csvweek">⬆︎ Woche als CSV exportieren</button>
+    <h2>Tage</h2><div class="card">${dayRows(rep)}</div>
+    <div class="hint">Tag antippen für Details und zum Bearbeiten.</div>`;
+  }
+  const rep = monthReport(month, monthProject);
+  return `<h1>Übersicht</h1>${seg}
+  <div class="card">
+    <div class="monthnav"><button data-month="-1">‹</button><span>${fmtMonth(month)}</span><button data-month="1">›</button></div>
+    ${proj}
   </div>
+  <h2>Summe</h2>${summaryCard(rep, 'im Monat')}
   <div style="height:12px"></div>
   <button class="btn secondary" data-act="csv">⬆︎ Monat als CSV exportieren</button>
-  <h2>Tage</h2>
-  <div class="card">
-    ${rep.days.map(x => {
-      const k = dayKey(x.date); const off = x.target === 0 && x.total === 0;
-      return `<div class="day ${off ? 'off' : ''}" data-day="${k}">
-        <span class="num" style="white-space:nowrap">${fmtDay(x.date)}</span>
-        <span class="small num">${x.absence ? KINDS[x.absence.kind].icon + (x.absence.half ? '½ ' : ' ') : ''}${x.first ? fmtTime(x.first) + '–' + (x.last ? fmtTime(x.last) : '…') : ''}</span>
-        <b class="num">${x.total || x.target ? hm(x.total) : ''}</b>
-        <span class="bal num ${x.balance >= 0 ? 'pos' : 'neg'}">${x.total || x.target ? hm(x.balance, true) : ''}</span>
-      </div>
-      ${openDay === k ? `<div class="daydetail">${x.es.map(e => entryRow(e)).join('')}
-        <div class="row"><button data-new="${k}">＋ Eintrag</button><span class="grow"></span><button data-absence-day="${k}">Abwesenheit</button></div></div>` : ''}`;
-    }).join('')}
-  </div>
+  <h2>Tage</h2><div class="card">${dayRows(rep)}</div>
   <div class="hint">Tag antippen für Details und zum Bearbeiten.</div>`;
 }
 
-function monthCSV(m, projectId) {
-  const rep = monthReport(m, projectId);
+function monthCSV(m, projectId, dates) {
+  const rep = periodReport(dates || monthDays(m), projectId);
   const lines = ['Datum;Beginn;Ende;Pause (h);Gearbeitet (h);Abwesenheit;Gutschrift (h);Gesamt (h);Soll (h);Saldo (h);Projekte'];
   for (const x of rep.days) {
     lines.push([fmtDate(x.date), x.first ? fmtTime(x.first) : '', x.last ? fmtTime(x.last) : '', dec(x.pause), dec(x.worked),
-      x.absence ? KINDS[x.absence.kind].title + (x.absence.half ? ' (½)' : '') : '', dec(x.credit), dec(x.total), dec(x.target), dec(x.balance),
+      x.absence ? (x.absence.auto ? x.absence.note : KINDS[x.absence.kind].title) + (x.absence.half ? ' (½)' : '') : '', dec(x.credit), dec(x.total), dec(x.target), dec(x.balance),
       x.projects.join(', ')].join(';'));
   }
   lines.push(['Summe', '', '', '', dec(rep.worked), '', dec(rep.credit), dec(rep.total), dec(rep.target), dec(rep.balance), ''].join(';'));
@@ -465,6 +571,11 @@ function viewAbsence() {
       <div class="grow">${KINDS[a.kind].title}${a.half ? ' (½)' : ''}${a.note ? `<div class="small muted">${esc(a.note)}</div>` : ''}</div>
       <span class="num small">${fmtDate(keyToDate(a.day))}</span><button class="danger" data-delabs="${a.id}">✕</button></div>`).join('')
       : `<div class="empty">Keine Abwesenheiten in ${absYear}</div>`}
+  </div>
+  <h2>Feiertage ${absYear}${settings().bundesland ? ' · ' + STATES[settings().bundesland] : ''}</h2>
+  <div class="card">
+    ${settings().bundesland ? Object.entries(holidaysFor(absYear)).sort().map(([k, n]) => `<div class="row ${isWorkday(keyToDate(k)) ? '' : 'muted'}"><span>🎉</span><span class="grow">${n}</span><span class="num small">${fmtDate(keyToDate(k))}</span></div>`).join('')
+      : '<div class="empty">Kein Bundesland gewählt. Lege es unter Einstellungen fest.</div>'}
   </div>`;
 }
 
@@ -494,6 +605,10 @@ function viewSettings() {
     <div class="row"><span class="grow">Wochenstunden</span><input id="weekly" type="number" inputmode="decimal" step="0.5" min="0" max="80" value="${s.weeklyHours}" style="width:80px"> h</div>
     <div class="row"><span class="grow">Pro Arbeitstag</span><span class="num muted">${hm(dailyTarget())} h</span></div>
   </div>
+  <h2>Feiertage</h2>
+  <div class="card"><div class="row"><span class="grow">Bundesland</span><select id="bundesland">${Object.entries(STATES).map(([k, n]) =>
+    `<option value="${k}" ${k === (s.bundesland || '') ? 'selected' : ''}>${n}</option>`).join('')}</select></div></div>
+  <div class="hint">Gesetzliche Feiertage werden automatisch als freie Tage gutgeschrieben. Regionale Feiertage (z. B. Mariä Himmelfahrt in Teilen Bayerns, Fronleichnam in Teilen von Sachsen/Thüringen) kannst du unter Abwesenheit als „Feiertag“ eintragen.</div>
   <h2>Arbeitstage</h2>
   <div class="card"><div class="row weekdays">${WEEKDAYS.map(([d, n]) => `<button data-wd="${d}" class="${s.workdays.includes(d) ? 'on' : ''}">${n}</button>`).join('')}</div></div>
   <h2>Schichtende</h2>
@@ -574,10 +689,10 @@ function addAbsence(day) {
   root => {
     const days = () => {
       const out = []; const a = keyToDate($('#afrom').value || d); const b = keyToDate($('#ato').value || d);
-      for (const x = new Date(a); x <= b; x.setDate(x.getDate() + 1)) if (isWorkday(x)) out.push(dayKey(x));
+      for (const x = new Date(a); x <= b; x.setDate(x.getDate() + 1)) if (isWorkday(x) && (kind === 'holiday' || !holidayAbsence(x))) out.push(dayKey(x));
       return out;
     };
-    const info = () => { $('#ainfo').textContent = `${days().length} Arbeitstag(e) werden eingetragen. Wochenenden und freie Tage werden übersprungen, vorhandene Einträge an diesen Tagen ersetzt.`; };
+    const info = () => { $('#ainfo').textContent = `${days().length} Arbeitstag(e) werden eingetragen. Wochenenden, Feiertage und freie Tage werden übersprungen, vorhandene Einträge an diesen Tagen ersetzt.`; };
     info();
     $('#afrom').onchange = () => { if ($('#ato').value < $('#afrom').value) $('#ato').value = $('#afrom').value; info(); };
     $('#ato').onchange = info;
@@ -612,6 +727,9 @@ async function exportCSV() {
   const name = `Arbeitszeit-${month.getFullYear()}-${pad(month.getMonth() + 1)}${monthProject ? '-' + (project(monthProject)?.name || '') : ''}.csv`;
   await shareFile(name, monthCSV(month, monthProject), 'text/csv');
 }
+async function exportWeekCSV() {
+  await shareFile(`Arbeitszeit-${week.getFullYear()}-KW${pad(weekNo(week))}.csv`, monthCSV(week, monthProject, weekDays(week)), 'text/csv');
+}
 async function backup() {
   const name = `Zeiterfassung-Sicherung-${dayKey(new Date())}.json`;
   const ok = await shareFile(name, JSON.stringify(state, null, 1), 'application/json');
@@ -640,12 +758,14 @@ document.addEventListener('click', ev => {
   const ds = t.dataset;
   if (ds.tab) { tab = ds.tab; openDay = null; render(); window.scrollTo(0, 0); return; }
   if (ds.act) {
-    ({ start: act.start, pause: act.pause, resume: act.resume, stop: act.stop, csv: exportCSV, backup,
+    ({ start: act.start, pause: act.pause, resume: act.resume, stop: act.stop, csv: exportCSV, csvweek: exportWeekCSV, backup,
        addabsence: () => addAbsence(), addproj: addProject })[ds.act]?.();
     return;
   }
   if (ds.edit && !t.closest('.sheet')) return editEntry(ds.edit);
   if (ds.new) return editEntry(null, ds.new);
+  if (ds.mode) { overviewMode = ds.mode; openDay = null; return render(); }
+  if (ds.week) { week = new Date(week.getFullYear(), week.getMonth(), week.getDate() + 7 * Number(ds.week)); openDay = null; return render(); }
   if (ds.month) { month = new Date(month.getFullYear(), month.getMonth() + Number(ds.month), 1); openDay = null; return render(); }
   if (ds.day) { openDay = openDay === ds.day ? null : ds.day; return render(); }
   if (ds.absenceDay) return addAbsence(ds.absenceDay);
@@ -671,6 +791,7 @@ document.addEventListener('change', ev => {
   }
   if (t.id === 'monthproj') { monthProject = t.value; render(); }
   if (t.id === 'weekly') { const v = parseFloat(String(t.value).replace(',', '.')); if (!isNaN(v) && v >= 0) commit(() => state.settings.weeklyHours = v); }
+  if (t.id === 'bundesland') commit(() => state.settings.bundesland = t.value);
   if (t.id === 'legal') commit(() => state.settings.legalBreak = t.checked);
   if (t.id === 'restore' && t.files[0]) restore(t.files[0]);
 });

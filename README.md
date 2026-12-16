@@ -6,7 +6,8 @@ Persönliche Arbeitszeiterfassung als Web-App fürs iPhone (zum Home-Bildschirm 
 - Wochenarbeitsstunden und Arbeitstage einstellbar
 - Urlaub, Krankheit, Feiertage, Überstundenabbau
 - Optionale Projekte
-- Monatsliste mit Stunden je Tag, Export als CSV
+- Wochenübersicht mit Diagramm und Monatsliste mit Stunden je Tag, Export als CSV
+- Gesetzliche Feiertage je Bundesland (in den Einstellungen wählbar)
 - Sicherung/Wiederherstellung als Datei (z. B. iCloud Drive)
 
 Alle Daten bleiben lokal auf dem Gerät (IndexedDB) und werden bei jeder Aktion automatisch gespeichert. Die App funktioniert offline.
